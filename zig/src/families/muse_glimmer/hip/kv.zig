@@ -3,6 +3,7 @@ const std = @import("std");
 const hip = @import("hip");
 const c = @import("muse_glimmer_config");
 const kv_pool = @import("core").kv_pool;
+const ops_mod = @import("ops.zig");
 
 const attn = hip.mg_attention;
 const DeviceBuffer = hip.DeviceBuffer;
@@ -179,6 +180,35 @@ pub const Kv = struct {
     wide_slot: ?usize = null,
     wide_at: usize = 0,
     wide_dirty: bool = false,
+    /// Per-layer pool pointer tables on device for single-launch tree KV compaction.
+    compact_ptrs: DeviceBuffer = undefined,
+    compact_ready: bool = false,
+
+    const ring_layers = c.slidingLayers();
+    const full_layers = c.fullLayers();
+    const compact_words = 2 * ring_layers + 4 * full_layers;
+
+    fn uploadCompactPtrs(kv: *Kv) !void {
+        var host: [compact_words]u64 = @splat(0);
+        var ri: usize = 0;
+        var fi: usize = 0;
+        for (0..c.layers) |li| {
+            const pl = kv.pool(li, false);
+            if (kindOf(li) == .ring) {
+                host[ri] = pl.k;
+                host[ring_layers + ri] = pl.v;
+                ri += 1;
+            } else {
+                const base = 2 * ring_layers;
+                host[base + fi] = pl.k;
+                host[base + full_layers + fi] = pl.v;
+                host[base + 2 * full_layers + fi] = pl.kscale;
+                host[base + 3 * full_layers + fi] = pl.vscale;
+                fi += 1;
+            }
+        }
+        try kv.compact_ptrs.upload(0, std.mem.sliceAsBytes(&host));
+    }
 
     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, p: Plan) !Kv {
         var kv: Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = try a.alloc(u32, p.tableWords()), .book = undefined, .leases = undefined };
@@ -198,6 +228,10 @@ pub const Kv = struct {
             b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(kindOf(li))) * layerPageBytes(kindOf(li)));
             made += 1;
         }
+        kv.compact_ptrs = try DeviceBuffer.alloc(r, compact_words * @sizeOf(u64));
+        errdefer kv.compact_ptrs.free();
+        kv.compact_ready = true;
+        try kv.uploadCompactPtrs();
         return kv;
     }
 
@@ -205,6 +239,7 @@ pub const Kv = struct {
         for (kv.leases) |*l| kv.book.finish(l);
         a.free(kv.leases);
         kv.book.deinit();
+        if (kv.compact_ready) kv.compact_ptrs.free();
         for (&kv.pools) |*b| b.free();
         kv.tables.free();
         a.free(kv.owned);
@@ -303,6 +338,56 @@ pub const Kv = struct {
         kv.book.deinit();
         kv.book = book;
         kv.plan = p;
+        if (kv.compact_ready) try kv.uploadCompactPtrs();
+    }
+
+    /// Compacts non-prefix accepted tree KV slots `p0 + path[i] -> p0 + i` across all sliding and global layers.
+    pub fn compact(kv: *Kv, o: *const ops_mod.Ops, stream: hip.Stream, slot: usize, p0: usize, path: []const u32) !void {
+        if (!kv.compact_ready or path.len == 0 or path.len > 32) return error.Invalid;
+        if (kv.wide_slot == slot) {
+            kv.wide_slot = null;
+            kv.wide_dirty = false;
+        }
+        var moves: usize = 0;
+        var dst: [32]c_int = @splat(0);
+        var src: [32]c_int = @splat(0);
+        for (path, 0..) |r, i| {
+            if (r == i) continue;
+            dst[moves] = @intCast(p0 + i);
+            src[moves] = @intCast(p0 + r);
+            moves += 1;
+        }
+        if (moves == 0) return;
+        const base = kv.compact_ptrs.base();
+        const ring_args: ops_mod.KvCompactArgs = .{
+            .kpools = base,
+            .vpools = base + ring_layers * @sizeOf(u64),
+            .table = kv.slotRow(.ring, slot),
+            .wrap = @intCast(kv.plan.wrap),
+            .count = kv.plan.count(.ring),
+            .moves = @intCast(moves),
+            .dst = dst,
+            .src = src,
+        };
+        try o.kvCompactBf16(stream, ring_args, ring_layers);
+        const fbase = base + 2 * ring_layers * @sizeOf(u64);
+        const full_args: ops_mod.KvCompactArgs = .{
+            .kpools = fbase,
+            .vpools = fbase + full_layers * @sizeOf(u64),
+            .kscales = fbase + 2 * full_layers * @sizeOf(u64),
+            .vscales = fbase + 3 * full_layers * @sizeOf(u64),
+            .table = kv.slotRow(.full, slot),
+            .wrap = 0,
+            .count = kv.plan.count(.full),
+            .moves = @intCast(moves),
+            .dst = dst,
+            .src = src,
+        };
+        if (full_cache.is8Bit()) {
+            try o.kvCompactI8(stream, full_args, full_layers);
+        } else {
+            try o.kvCompactBf16(stream, full_args, full_layers);
+        }
     }
 
     fn allocFull(kv: *Kv, r: *const hip.Runtime, p: Plan) !void {

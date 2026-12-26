@@ -23,6 +23,13 @@ pub const Layout = struct { words: usize = lp_words, ids: usize = 2, logits: usi
 /// A backend's rows apart (HIP's downloads): ids and f32 logits `topk` a row, f32 selector projections `rank` a row.
 pub const Apart = struct { ids: []const u32, logits: []const f32, projected: []const f32 };
 
+/// Tunable tree growth parameters (defaults match upstream DFlash2/DSpine).
+pub const TreeParams = struct {
+    branch: usize = branch,
+    scale: f64 = scale,
+    edge_weight: f64 = edge_weight,
+};
+
 /// A hold's rows: each row's logprob words (ids, then logits at lp_top), its selector projection, the codebooks.
 pub const Candidates = struct {
     words: []const u8 = &.{},
@@ -40,6 +47,8 @@ pub const Candidates = struct {
     apart: ?Apart = null, // the rows apart instead of `words` and `projected`
     // Precomputed f32 [row][sender][candidate] selector edges (row 0 uses sender 0).
     edges: ?[]const f32 = null,
+    // Best-first tree hyperparameters (defaults: branch=4, scale=1.5, edge_weight=0.6).
+    tree: TreeParams = .{},
 };
 
 /// Row `r`'s candidate row buffers and top-k width fit the candidate layout before any read.
@@ -303,6 +312,8 @@ fn logitAt(c: Candidates, r: usize, j: usize) f32 {
 fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
     try checkRow(c, r);
     const row = if (c.table) tableRow(c, r, pred) else null;
+    const ew = c.tree.edge_weight;
+    const sc = c.tree.scale;
     var most: f64 = -std.math.inf(f64);
     if (!c.table and c.edges == null and c.rank > 0 and c.rank <= 512) {
         const rank = c.rank;
@@ -349,7 +360,7 @@ fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
         }
         for (0..c.topk) |jj| {
             if (!std.math.isFinite(edges[jj])) return error.ProposalNonfinite;
-            const v = drawn(c, r, ids_r[jj], unaries[jj] + edge_weight * edges[jj]) / scale;
+            const v = drawn(c, r, ids_r[jj], unaries[jj] + ew * edges[jj]) / sc;
             if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
             out[jj] = v;
             most = @max(most, v);
@@ -360,15 +371,15 @@ fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
             const u: f64 = logitAt(c, r, j);
             const edge = er[j];
             if (std.math.isNan(u) or u == std.math.inf(f64) or !std.math.isFinite(edge)) return error.ProposalNonfinite;
-            const v = drawn(c, r, idAt(c, r, j), u + edge_weight * @as(f64, edge)) / scale;
+            const v = drawn(c, r, idAt(c, r, j), u + ew * @as(f64, edge)) / sc;
             if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
             out[j] = v;
             most = @max(most, v);
         }
     } else {
         for (0..c.topk) |j| {
-            const s = try score(c, r, pred, row, j, edge_weight);
-            const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else scale);
+            const s = try score(c, r, pred, row, j, ew);
+            const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else sc);
             if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
             out[j] = v;
             most = @max(most, v);
@@ -417,8 +428,9 @@ fn growImpl(
     trace: if (traced) *GrowTrace else void,
 ) !usize {
     const Open = struct { cost: f64, parent: i32, token: u32, row: usize, own: f64 };
+    const br = @max(@as(usize, 1), @min(@as(usize, 12), c.tree.branch));
 
-    var open: [branch * (most_window + 1)]Open = undefined;
+    var open: [12 * (most_window + 1)]Open = undefined;
     var n_open: usize = 0;
     var count: usize = 0;
     var pred = pending;
@@ -437,7 +449,7 @@ fn growImpl(
                     return v[a] > v[b] or (v[a] == v[b] and a < b);
                 }
             }.more);
-            for (order[0..@min(branch, c.topk)]) |j| {
+            for (order[0..@min(br, c.topk)]) |j| {
                 if (!std.math.isFinite(lc[j]) or n_open == open.len) break;
                 open[n_open] = .{ .cost = path - lc[j], .parent = parent, .token = idAt(c, row, j), .row = row, .own = lc[j] };
                 if (comptime traced) {
@@ -535,7 +547,8 @@ test "best first: a node's children follow it, the cheapest open node first, cha
 }
 
 fn expectGrowTrace(comptime most_window: usize, c: Candidates, pending: u32, rows: usize, most: usize, capture: *const GrowTrace) !void {
-    var open: [branch * (most_window + 1)]GrowNode = undefined;
+    const br = @max(@as(usize, 1), @min(@as(usize, 12), c.tree.branch));
+    var open: [12 * (most_window + 1)]GrowNode = undefined;
     var n_open: usize = 0;
     var count: usize = 0;
     var event: usize = 0;
@@ -554,7 +567,7 @@ fn expectGrowTrace(comptime most_window: usize, c: Candidates, pending: u32, row
                     return v[a] > v[b] or (v[a] == v[b] and a < b);
                 }
             }.more);
-            for (order[0..@min(branch, c.topk)]) |j| {
+            for (order[0..@min(br, c.topk)]) |j| {
                 if (!std.math.isFinite(lc[j]) or n_open == open.len) break;
                 const inserted: GrowNode = .{ .sequence = @intCast(event), .cost = path - lc[j], .parent = parent, .token = idAt(c, row, j), .row = row, .own = lc[j] };
                 try std.testing.expect(event < capture.len);

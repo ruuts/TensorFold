@@ -50,6 +50,7 @@ pub const QkKvArgs = extern struct {
     wrap: c_int,
     count: u32,
     rows: c_int = 0,
+    rope_pos: u64 = 0,
 };
 
 /// tf_mg_qk_kv_i8_wht's launch argument (text.hip QkKvI8Args).
@@ -71,6 +72,22 @@ pub const QkKvI8Args = extern struct {
     wrap: c_int,
     count: u32,
     rows: c_int = 0,
+    rope_pos: u64 = 0,
+};
+
+/// tf_mg_kv_compact_* launch argument (text.hip KvCompactArgs).
+pub const KvCompactArgs = extern struct {
+    kpools: u64,
+    vpools: u64,
+    kscales: u64 = 0,
+    vscales: u64 = 0,
+    table: u64,
+    wrap: c_int,
+    count: u32,
+    moves: c_int,
+    pad: c_int = 0,
+    dst: [32]c_int,
+    src: [32]c_int,
 };
 
 /// tf_mg_nv4_tail_r*'s second argument (text.hip TailArgs).
@@ -88,8 +105,9 @@ pub const SnapCopyBatch = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(QkKvArgs) == 96);
-    std.debug.assert(@sizeOf(QkKvI8Args) == 112);
+    std.debug.assert(@sizeOf(QkKvArgs) == 104);
+    std.debug.assert(@sizeOf(QkKvI8Args) == 120);
+    std.debug.assert(@sizeOf(KvCompactArgs) == 312);
     std.debug.assert(@sizeOf(TailArgs) == 48);
     std.debug.assert(@sizeOf(SnapCopyItem) == 16);
     std.debug.assert(@sizeOf(SnapCopyBatch) == 8 + snap_copy_max * 16);
@@ -112,6 +130,8 @@ pub const Ops = struct {
     qk_kv_i8_wht_row_fn: Function,
     softcap_fn: Function,
     snap_copy_fn: Function,
+    kv_compact_bf16_fn: Function,
+    kv_compact_i8_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
     gfx12: bool,
@@ -138,6 +158,8 @@ pub const Ops = struct {
             .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
             .softcap_fn = try module.function("tf_mg_softcap"),
             .snap_copy_fn = try module.function("tf_mg_snap_copy"),
+            .kv_compact_bf16_fn = try module.function("tf_mg_kv_compact_bf16"),
+            .kv_compact_i8_fn = try module.function("tf_mg_kv_compact_i8"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
             .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
         };
@@ -244,6 +266,16 @@ pub const Ops = struct {
     pub fn snapCopy(o: *const Ops, s: Stream, stage: u64, b: SnapCopyBatch) !void {
         if (b.count <= 0 or b.count > snap_copy_max) return error.Invalid;
         try go(o.snap_copy_fn, s, .{ .x = @intCast(b.count) }, threads, .{ stage, b });
+    }
+
+    pub fn kvCompactBf16(o: *const Ops, s: Stream, a: KvCompactArgs, layers: usize) !void {
+        if (layers == 0 or a.moves <= 0 or a.moves > 32) return error.Invalid;
+        try go(o.kv_compact_bf16_fn, s, .{ .x = @intCast(layers), .y = kv_heads }, head_dim, .{a});
+    }
+
+    pub fn kvCompactI8(o: *const Ops, s: Stream, a: KvCompactArgs, layers: usize) !void {
+        if (layers == 0 or a.moves <= 0 or a.moves > 32) return error.Invalid;
+        try go(o.kv_compact_i8_fn, s, .{ .x = @intCast(layers), .y = kv_heads }, head_dim, .{a});
     }
 };
 

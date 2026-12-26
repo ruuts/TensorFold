@@ -31,10 +31,13 @@ pub const DecodeQ8Args = extern struct {
     window: c_int,
     rows: c_int,
     scale_log2: f32,
+    tree_mask: u64 = 0,
+    tree_base: u64 = 0,
+    rope_pos: u64 = 0,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(DecodeQ8Args) == 120);
+    std.debug.assert(@sizeOf(DecodeQ8Args) == 144);
     std.debug.assert(@offsetOf(DecodeQ8Args, "q_ld") == 88 and @offsetOf(DecodeQ8Args, "scale_log2") == 116);
 }
 
@@ -76,6 +79,9 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
         .window = @intCast(r.window),
         .rows = @intCast(r.rows),
         .scale_log2 = mg.scaleLog2(scale),
+        .tree_mask = r.tree_mask,
+        .tree_base = r.tree_base,
+        .rope_pos = r.rope_pos,
     };
 }
 
@@ -133,7 +139,7 @@ test "mg attention workspace and ring sizes" {
 }
 
 test "mg attention DecodeQ8Args ABI matches attention_abi.hpp" {
-    try std.testing.expectEqual(@as(usize, 120), @sizeOf(DecodeQ8Args));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(DecodeQ8Args));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(DecodeQ8Args, "q_ld"));
     try std.testing.expectEqual(@as(usize, 116), @offsetOf(DecodeQ8Args, "scale_log2"));
 }

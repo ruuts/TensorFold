@@ -24,7 +24,7 @@ pub const Spec = struct {
 
 pub const qwen4: Spec = .{ .vocab = vocab_qwen4, .head_rows = head_rows, .tail_lo = tail_lo, .tail_rows = tail_rows };
 /// Muse-Glimmer 1.5 (200k frequency-ordered BPE + 2048 specials; all 15 active specials sit in 200000..200092).
-pub const muse_glimmer: Spec = .{ .vocab = vocab_muse_glimmer, .head_rows = 81920, .tail_lo = 200000, .tail_rows = 256 };
+pub const muse_glimmer: Spec = .{ .vocab = vocab_muse_glimmer, .head_rows = 98304, .tail_lo = 200000, .tail_rows = 256 };
 
 /// Returns the shortlist range spec for a supported vocabulary size, else null.
 pub fn specFor(vocab: usize) ?Spec {
@@ -168,11 +168,11 @@ test "inShortlist covers Qwen4 head and special tail ranges exclusively" {
     try std.testing.expect(!inShortlist(vocab_qwen4));
 }
 
-test "Muse-Glimmer shortlist spec covers top 81920 BPE and 200000..200256 specials" {
+test "Muse-Glimmer shortlist spec covers top 98304 BPE and 200000..200256 specials" {
     const sp = specFor(vocab_muse_glimmer).?;
     try std.testing.expect(sp.contains(0));
-    try std.testing.expect(sp.contains(81919));
-    try std.testing.expect(!sp.contains(81920));
+    try std.testing.expect(sp.contains(98303));
+    try std.testing.expect(!sp.contains(98304));
     try std.testing.expect(!sp.contains(199999));
     try std.testing.expect(sp.contains(200000));
     try std.testing.expect(sp.contains(200092));
@@ -231,7 +231,7 @@ test "rowSlice computes exact device offsets for mlx, dense, bf16, and packed nv
         .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = 0.25, .records = 0x100000, .col_fold = 0x90000000 },
     };
     const msl = headSlices(mg_nvfp4).?;
-    try std.testing.expectEqual(@as(u32, 81920), msl.head.n);
+    try std.testing.expectEqual(@as(u32, 98304), msl.head.n);
     try std.testing.expectEqual(@as(u32, 256), msl.tail.n);
     try std.testing.expectEqual(@as(usize, 200000), msl.tail_lo);
     try std.testing.expectEqual(@as(u64, 0x100000), msl.head.nvfp4.?.records);

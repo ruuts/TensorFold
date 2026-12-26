@@ -75,15 +75,25 @@ __device__ __forceinline__ long long page_base(unsigned pg, unsigned count, int 
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
 
-// The bf16 lanes of a V^T fragment whose keys k .. k + 7 lie in [lo, P]; the others read 0.
+__device__ __forceinline__ bool key_visible(int key, int lo, int P, int tbase, uint64_t tmask) {
+    if (key < lo || key > P) return false;
+    if (tmask && key >= tbase) {
+        const int d = key - tbase;
+        return d < 64 && ((tmask >> d) & 1ULL) != 0ULL;
+    }
+    return true;
+}
+
+// The bf16 lanes of a V^T fragment whose keys k .. k + 7 are visible; the others read 0.
 template <class F>
-__device__ __forceinline__ bf16x8 keep_keys(bf16x8 f, int k, int lo, int P) {
+__device__ __forceinline__ bf16x8 keep_keys(bf16x8 f, int k, int lo, int P, int tbase = 0, uint64_t tmask = 0ULL) {
     if constexpr (F::keep_masked_v) return f;
     u32x4 w = __builtin_bit_cast(u32x4, f);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int a = k + 2 * i;
-        w[i] &= (a >= lo && a <= P ? 0xffffu : 0u) | (a + 1 >= lo && a + 1 <= P ? 0xffff0000u : 0u);
+        w[i] &= (key_visible(a, lo, P, tbase, tmask) ? 0xffffu : 0u) |
+                (key_visible(a + 1, lo, P, tbase, tmask) ? 0xffff0000u : 0u);
     }
     return __builtin_bit_cast(bf16x8, w);
 }
@@ -96,7 +106,7 @@ constexpr int kDs = 0x100, kVm = 0x020;
 // read issued one key block ahead. A tile the row sees none of leaves m, l and o unchanged bit for bit.
 template <bool PART, class F, int KM, CacheFmt C, class KF, class VF, class SF>
 __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
-                                          float sl, KF kf, VF vf, SF sf) {
+                                          float sl, KF kf, VF vf, SF sf, int tbase = 0, uint64_t tmask = 0ULL) {
     const int hi = (threadIdx.x & 31) >> 4;
     decltype(vf(0, 0)) vc[8];
 #pragma unroll
@@ -124,7 +134,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int key = k0 + 16 * b + 8 * hi + i;
-                if (key < lo || key > P) s[b][i] = -INFINITY;
+                if (!key_visible(key, lo, P, tbase, tmask)) s[b][i] = -INFINITY;
             }
     }
     float tm = -INFINITY;
@@ -160,7 +170,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int key = k0 + 16 * b + 8 * hi + i;
-                    if (key < lo || key > P) pv[i] = 0.f;  // an unwritten key's scale may be NaN
+                    if (!key_visible(key, lo, P, tbase, tmask)) pv[i] = 0.f;  // an unwritten key's scale may be NaN
                 }
             }
             pf = pack8(pv);
@@ -176,7 +186,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             bf16x8 v = as_bf16<C>(vc[j]);
-            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P, tbase, tmask);
             o[j] = mma(v, pf, o[j]);
         }
         if (b < 3) {
@@ -188,9 +198,11 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
 
 template <class F, int KM, CacheFmt C, class KF, class VF, class SF = NoScale>
 __device__ __forceinline__ void tile(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
-                                     KF kf, VF vf, SF sf = {}) {
-    if (k0 >= lo && k0 + 63 <= P) tile_step<false, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
-    else tile_step<true, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+                                     KF kf, VF vf, SF sf = {}, int tbase = 0, uint64_t tmask = 0ULL) {
+    if (k0 >= lo && k0 + 63 <= P && (!tmask || k0 + 63 < tbase))
+        tile_step<false, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    else
+        tile_step<true, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf, tbase, tmask);
 }
 
 // The last tile a row at P reads; Exact reads through P, the drop control stops a tile short.
@@ -202,12 +214,14 @@ __device__ __forceinline__ int last_tile(int P) {
 // A tile with K from the staged LDS page and V^T straight from the V page at vbase.
 template <CacheFmt C, class F, class A>
 __device__ __forceinline__ void lds_tile(const A& a, const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
-                                         const u32x4* sK, long long vbase, const u32x4* sS) {
+                                         const u32x4* sK, long long vbase, const u32x4* sS, int tbase = 0, uint64_t tmask = 0ULL) {
     const int lane = threadIdx.x & 31;
     const auto kf = [&](int b, int st) { return __builtin_bit_cast(bf16x8, sK[(8 * b + st) * 32 + lane]); };
     const auto vf = [&](int b, int j) { return page_frag<C>(a.vpool, vbase, 4 * j + b); };
-    if constexpr (C != CacheFmt::Bf16) tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
-    else tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+    if constexpr (C != CacheFmt::Bf16)
+        tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)}, tbase, tmask);
+    else
+        tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, NoScale{}, tbase, tmask);
 }
 
 __device__ __forceinline__ void load_q(const __bf16* q, int q_ld, int row, int kvh, bf16x8 (&qf)[8]) {
@@ -501,7 +515,10 @@ template <class F, CacheFmt C>
 __device__ __forceinline__ void decode(const DecodeArgs& a) {
     const int row = blockIdx.z, kvh = blockIdx.y, wave = threadIdx.x >> 5;
     const RowMeta mt = a.meta[row];
-    const int P = mt.pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window);
+    const int P = mt.pos, rp = a.rope_pos ? a.rope_pos[row] : P;
+    const int lo = row_lo(rp, a.window), Ck = chunk_keys(P, a.window);
+    const int tbase = a.tree_base ? a.tree_base[row] : 0;
+    const uint64_t tmask = a.tree_mask ? a.tree_mask[row] : 0ULL;
     const int j = blockIdx.x * 4 + wave;
     const int c = lo / Ck + j;
     if (c > P / Ck) return;
@@ -519,8 +536,8 @@ __device__ __forceinline__ void decode(const DecodeArgs& a) {
         const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
         const auto kf = [&](int b, int s) { return as_bf16<C>(page_frag<C>(a.kpool, base, 8 * b + s)); };
         const auto vf = [&](int b, int jj) { return page_frag<C>(a.vpool, base, 4 * jj + b); };
-        if constexpr (C != CacheFmt::Bf16) tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
-        else tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+        if constexpr (C != CacheFmt::Bf16) tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD}, tbase, tmask);
+        else tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, NoScale{}, tbase, tmask);
     }
     store_partial(a, row, kvh, j, m, l, o);
 }
@@ -534,14 +551,17 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5;
     const int2 g = a.groups[blockIdx.z];
     const RowMeta first = a.meta[g.x];
-    const int glo = row_lo(first.pos, a.window);
+    const int glo = row_lo(a.tree_base ? a.tree_base[g.x] : first.pos, a.window);
     const int plast = a.meta[g.x + g.y - 1].pos;
     const int S = super_keys_for(a.window, plast);
     const int sc = glo / S + blockIdx.x;
     if (sc * S > plast) return;
     const bool live = wave < g.y;
     const int row = g.x + min(wave, g.y - 1);
-    const int P = a.meta[row].pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window), tl = last_tile<F>(P);
+    const int P = a.meta[row].pos, rp = a.rope_pos ? a.rope_pos[row] : P;
+    const int lo = row_lo(rp, a.window), Ck = chunk_keys(P, a.window), tl = last_tile<F>(P);
+    const int tbase = a.tree_base ? a.tree_base[row] : 0;
+    const uint64_t tmask = a.tree_mask ? a.tree_mask[row] : 0ULL;
     const unsigned* table = a.tables + static_cast<long long>(first.seq) * a.table_ld;
     bf16x8 qf[8];
     load_q(a.q, a.q_ld, row, kvh, qf);
@@ -575,7 +595,7 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
             }
             cur = k0 / Ck;
         }
-        if (t <= tl) lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
+        if (t <= tl) lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS, tbase, tmask);
     }
     if (cur >= 0) store_partial(a, row, kvh, cur - lo / Ck, m, l, o);
 }
@@ -588,8 +608,9 @@ template <class F, bool WHT = false>
 __device__ __forceinline__ void merge(const MergeArgs& a) {
     __shared__ float smax[4], sl[4], so[4][kD];
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x & 127, gq = threadIdx.x >> 7;
-    const int P = a.meta[row].pos;
-    const int n = row_chunks(P, a.window) - (F::merge_drop_last ? 1 : 0);
+    const int P = a.meta[row].pos, rp = a.rope_pos ? a.rope_pos[row] : P;
+    const int Ck = chunk_keys(P, a.window);
+    const int n = (P / Ck - row_lo(rp, a.window) / Ck + 1) - (F::merge_drop_last ? 1 : 0);
     const long long slot = (static_cast<long long>(row) * kHeads + h) * a.max_chunks;
     float M = -INFINITY;
     for (int j = gq; j < n; j += 4) M = fmaxf(M, a.part_ml[(slot + j) * 2]);

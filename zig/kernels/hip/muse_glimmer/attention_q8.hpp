@@ -123,11 +123,14 @@ __device__ __forceinline__ void verify_q8(const DecodeQ8Args& a) {
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5;
     const int2 g = a.groups[blockIdx.z];
     const RowMeta first = a.meta[g.x];
-    const int glo = row_lo(first.pos, a.window);
+    const int glo = row_lo(a.tree_base ? a.tree_base[g.x] : first.pos, a.window);
     const int plast = a.meta[g.x + g.y - 1].pos;
     const bool live = wave < g.y;
     const int row = g.x + min(wave, g.y - 1);
-    const int P = a.meta[row].pos, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+    const int P = a.meta[row].pos, rp = a.rope_pos ? a.rope_pos[row] : P;
+    const int lo = row_lo(rp, a.window), tl = last_tile<F>(P);
+    const int tbase = a.tree_base ? a.tree_base[row] : 0;
+    const uint64_t tmask = a.tree_mask ? a.tree_mask[row] : 0ULL;
     const unsigned* table = a.tables + static_cast<long long>(first.seq) * a.table_ld;
     bf16x8 qf[8];
     load_q(a.q, a.q_ld, row, kvh, qf);
@@ -150,7 +153,7 @@ __device__ __forceinline__ void verify_q8(const DecodeQ8Args& a) {
         }
         const int k0 = t * 64;
         if (!live || k0 + 63 < lo || k0 > P || t > tl) continue;
-        lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
+        lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS, tbase, tmask);
     }
     if (live) store_q8_1chunk<C == CacheFmt::I8>(a, row, kvh, o, m, l);
 }

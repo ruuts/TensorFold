@@ -138,7 +138,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     own.startup = startup;
     var facts = h.facts();
     if (d) |x| {
-        mdraft.measure(e, dc.?.block, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
+        const widest = @max(dc.?.block, x.tree_nodes + 1);
+        mdraft.measure(e, widest, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
         for (own.costs.window[0..own.costs.windows]) |w| x.setCost(w.width, w.ms);
         mdraft.applyCosts(&facts, &own.costs);
         for (own.costs.window[0..own.costs.windows]) |w| std.log.info("muse_glimmer HIP verify window {d} rows {d:.2} ms", .{ w.width, w.ms });

@@ -9,6 +9,14 @@ const util = @import("util.zig");
 const dr = lanes.drafter;
 const Ctx = context.Ctx;
 
+const lone_tree: lanes.draft_tree.TreeParams = .{ .branch = 6, .scale = 1.0, .edge_weight = 0.85 };
+const shared_tree: lanes.draft_tree.TreeParams = .{ .branch = 4, .scale = 1.5, .edge_weight = 0.6 };
+
+/// Adaptive best-first tree parameters: sharper/wider for lone streams, softer/compact for shared concurrent rounds.
+pub fn treeParamsFor(streams: usize) lanes.draft_tree.TreeParams {
+    return if (streams <= 1) lone_tree else shared_tree;
+}
+
 pub const Job = struct {
     act: hip.ops.Kind,
     topk: usize,
@@ -28,9 +36,16 @@ pub const Job = struct {
     pub fn runRange(j: Job, lo: usize, hi: usize) !void {
         if (lo >= hi) return;
         const per = j.per;
+        const tree_params = treeParamsFor(j.items.len);
+        const is_shared = j.items.len > 1;
+        const shared_limit: usize = if (is_shared)
+            @min(j.tree_nodes, @max(@as(usize, 15), 256 / j.items.len -| 1))
+        else
+            j.tree_nodes;
         for (lo..hi) |i| {
             const it = j.items[i];
             const ctx = j.contexts[i];
+            ctx.shared_tree = is_shared;
             const rows_need: usize = if (j.tree_nodes > 0) (if (it.depth == 0) 0 else per) else @min(it.depth, per);
             if (rows_need > 0) {
                 const k_off = i * per * j.topk;
@@ -50,9 +65,10 @@ pub const Job = struct {
                 .successor = j.successor,
                 .sampling = it.sampling,
                 .position = it.position,
+                .tree = tree_params,
             };
             if (j.tree_nodes > 0) {
-                const limit = if (it.depth == 0) 0 else j.tree_nodes;
+                const limit = if (it.depth == 0) 0 else shared_limit;
                 ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
                 ctx.held_n = ctx.grown;
             } else {

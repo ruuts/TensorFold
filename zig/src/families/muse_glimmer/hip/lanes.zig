@@ -22,9 +22,12 @@ pub const Lane = struct {
     slot: usize,
     stream: *lanes.Stream,
     len: usize = 0,
+    tapped_end: usize = 0,
     id: u32 = 0,
     fill: ?glue.Fill = null,
     pending: ?glue.Pending = null,
+    pending_tree: bool = false,
+    pending_parents: [64]i32 = @splat(-1),
     first_handle: ?u64 = null,
     first_row: ?[]u16 = null,
     held: [0]u32 = .{},
@@ -436,6 +439,26 @@ pub const Hip = struct {
         if (rows > pending.rows) return error.Invalid;
         lane.len += rows;
         lane.pending = null;
+        lane.pending_tree = false;
+    }
+
+    /// Keeps an accepted chain prefix or non-prefix tree path, compacting KV slots when non-prefix.
+    pub fn keepPath(h: *Hip, lane: *Lane, path: []const u32) !void {
+        const pending = lane.pending orelse return error.NoPendingRows;
+        if (path.len == 0 or path.len > pending.rows or path[0] != 0) return error.Invalid;
+        var prefix = true;
+        for (path, 0..) |r, i| {
+            if (r >= pending.rows) return error.Invalid;
+            if (r != i) prefix = false;
+            if (i > 0) {
+                if (r <= path[i - 1]) return error.Invalid;
+                if (lane.pending_tree and lane.pending_parents[r] != @as(i32, @intCast(path[i - 1]))) return error.Invalid;
+            }
+        }
+        if (!prefix) try h.e.kv.compact(&h.e.ops, h.e.stream, lane.slot, lane.len, path);
+        lane.len += path.len;
+        lane.pending = null;
+        lane.pending_tree = false;
     }
 
     pub fn flush(_: *Hip) !void {}
@@ -446,10 +469,10 @@ pub const Hip = struct {
         if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
     }
 
-    /// Rows of `lane`'s tap ring: every position a forward wrote, its pending verify rows included.
+    /// Rows of `lane`'s tap ring: every position a forward wrote, including pending and non-prefix tree rows.
     pub fn features(h: *Hip, lane: *Lane, layers: []const u32, start: u64, count: u32) !be.Features {
         const t = h.taps orelse return error.NoTaps;
-        const written = lane.len + if (lane.pending) |p| p.rows else 0;
+        const written = @max(lane.len + if (lane.pending) |p| p.rows else 0, lane.tapped_end);
         return t.features(lane.slot, layers, start, count, written);
     }
 
@@ -458,6 +481,27 @@ pub const Hip = struct {
             if (r.depth != 0) return error.NoDraftHead;
             try glue.keepFor(h, try h.streams.get(r.stream), r);
         }
+    }
+
+    fn windowTokensMaybeTree(w: be.Window, len: usize, out: []u32) !usize {
+        if (w.parents == null) return glue.windowTokens(w, &.{}, len, out);
+        if (w.held > 0) return error.NoHeldDrafts;
+        const n = w.rows();
+        const ps = w.parents.?;
+        if (n == 0 or n > 64 or n > out.len or ps.len != n or ps[0] != -1 or w.positions.len != n) return error.WindowTooWide;
+        var depths: [64]usize = undefined;
+        depths[0] = 0;
+        if (w.positions[0] != len + 1) return error.PositionMismatch;
+        for (1..n) |r| {
+            const p = ps[r];
+            if (p < 0 or p >= @as(i32, @intCast(r))) return error.Invalid;
+            depths[r] = depths[@intCast(p)] + 1;
+            if (depths[r] >= 32) return error.Invalid;
+            if (w.positions[r] != len + 1 + depths[r]) return error.PositionMismatch;
+        }
+        out[0] = w.pending;
+        @memcpy(out[1..n], w.tokens);
+        return n;
     }
 
     pub fn verify(h: *Hip, windows: []const be.Window, out: []be.Verified) !void {
@@ -471,10 +515,10 @@ pub const Hip = struct {
         for (windows, out, 0..) |w, result, i| {
             const lane = try h.streams.get(w.stream);
             try glue.settle(h, lane);
-            const n = try glue.windowTokens(w, &.{}, lane.len, tokens[total..]);
+            const n = try windowTokensMaybeTree(w, lane.len, tokens[total..]);
             if (n > most - total or result.sampled.len != n or result.drafts.len != n - 1 or lane.len + n > h.e.window) return error.WindowTooWide;
             if (w.masks.len != 0 and w.masks.len != n * ((h.e.drawer.vocab + 31) / 32)) return error.Invalid;
-            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len };
+            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len, .parents = w.parents };
             glue.requests(w, reqs[total..]);
             total += n;
         }
@@ -488,10 +532,19 @@ pub const Hip = struct {
         }
         var at: usize = 0;
         for (windows, out) |w, *result| {
-            @memcpy(result.sampled, drawn[at..][0..w.rows()]);
+            const n = w.rows();
+            const lane = try h.streams.get(w.stream);
+            @memcpy(result.sampled, drawn[at..][0..n]);
             @memcpy(result.drafts, w.tokens);
-            (try h.streams.get(w.stream)).pending = .{ .rows = w.rows() };
-            at += w.rows();
+            lane.pending = .{ .rows = n };
+            lane.tapped_end = lane.len + n;
+            if (w.parents) |ps| {
+                lane.pending_tree = true;
+                @memcpy(lane.pending_parents[0..n], ps);
+            } else {
+                lane.pending_tree = false;
+            }
+            at += n;
         }
     }
 };

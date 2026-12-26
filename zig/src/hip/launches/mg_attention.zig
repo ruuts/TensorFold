@@ -86,13 +86,16 @@ pub const DecodeArgs = extern struct {
     max_chunks: c_int,
     scale_log2: f32,
     pad: c_int = 0,
+    tree_mask: u64 = 0,
+    tree_base: u64 = 0,
+    rope_pos: u64 = 0,
 };
 
 /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
-pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int };
+pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int, rope_pos: u64 = 0 };
 
 /// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][rows].
-pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
+pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int, rope_pos: u64 = 0 };
 
 const q8 = @import("mg_attention_q8.zig");
 pub const DecodeQ8Args = q8.DecodeQ8Args;
@@ -120,9 +123,9 @@ pub const KvWriteArgs = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(PrefillArgs) == 112);
-    std.debug.assert(@sizeOf(DecodeArgs) == 112);
-    std.debug.assert(@sizeOf(MergeArgs) == 56);
-    std.debug.assert(@sizeOf(MergeQ8Args) == 64);
+    std.debug.assert(@sizeOf(DecodeArgs) == 136);
+    std.debug.assert(@sizeOf(MergeArgs) == 64);
+    std.debug.assert(@sizeOf(MergeQ8Args) == 72);
     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
     std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
@@ -255,6 +258,29 @@ pub fn rowChunks(pos: u32, window: u32) u32 {
 pub fn maxChunks(meta: []const RowMeta, window: u32) u32 {
     var most: u32 = 0;
     for (meta) |m| most = @max(most, rowChunks(@intCast(m.pos), window));
+    return most;
+}
+
+/// Chunk stride when tree rows carry distinct `kv_pos = meta[r].pos` and lower `rope_pos[r]`.
+pub fn maxChunksTree(meta: []const RowMeta, rope: []const i32, window: u32) u32 {
+    var most: u32 = 0;
+    for (meta, rope) |m, rp| {
+        const p: u32 = @intCast(m.pos);
+        const c = chunkKeys(p, window);
+        most = @max(most, p / c - rowLo(@intCast(rp), window) / c + 1);
+    }
+    return most;
+}
+
+/// Exact verify grid x for tree `groups` using `tree_base[g.first]` for `glo`.
+pub fn verifySupersTreeForGroups(meta: []const RowMeta, base: []const i32, groups: []const Group, window: u32) u32 {
+    var most: u32 = 0;
+    for (groups) |g| {
+        const first: u32 = @intCast(base[@intCast(g.first)]);
+        const last: u32 = @intCast(meta[@intCast(g.first + g.rows - 1)].pos);
+        const sk = superKeysFor(window, last);
+        most = @max(most, last / sk - rowLo(first, window) / sk + 1);
+    }
     return most;
 }
 
@@ -409,6 +435,9 @@ pub const Rows = struct {
     max_chunks: u32,
     part_o: u64,
     part_ml: u64,
+    tree_mask: u64 = 0,
+    tree_base: u64 = 0,
+    rope_pos: u64 = 0,
 };
 
 fn decodeOk(pool: Pool, r: Rows, span: u32) bool {
@@ -437,6 +466,9 @@ fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
         .window = @intCast(r.window),
         .max_chunks = @intCast(r.max_chunks),
         .scale_log2 = scaleLog2(scale),
+        .tree_mask = r.tree_mask,
+        .tree_base = r.tree_base,
+        .rope_pos = r.rope_pos,
     };
 }
 
@@ -524,7 +556,7 @@ pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) E
     if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge_q8");
     const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
     var a: Args = .{};
-    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows) });
+    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows), .rope_pos = r.rope_pos });
     // Avoid gfx12 64-multiple gridDim.y workgroup distribution aliasing that spikes merge latency 2.5x.
     const gy: u32 = if (r.rows >= 64 and r.rows % 64 == 0) r.rows + 1 else r.rows;
     try l.go(f, dim(heads / 2, gy, 1), dim(64, 1, 1), 0, s, &a);
@@ -538,7 +570,7 @@ pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error
 fn mergeWithBlock(l: *const Launcher, f: Function, blk: u32, r: Rows, m: Merge, s: S) Error!void {
     if (!mergeRowsOk(r) or !rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
     var a: Args = .{};
-    try a.add(MergeArgs{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .out = m.out, .g_ld = @intCast(m.g_ld), .o_ld = @intCast(m.o_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
+    try a.add(MergeArgs{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .out = m.out, .g_ld = @intCast(m.g_ld), .o_ld = @intCast(m.o_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rope_pos = r.rope_pos });
     try l.go(f, dim(heads, r.rows, 1), dim(blk, 1, 1), 0, s, &a);
 }
 

@@ -579,9 +579,10 @@ struct QkKvArgs {
     int table_ld, wrap;
     unsigned count;
     int rows;
+    const int* rope_pos;  // optional [rows]: logical RoPE position (null: meta[row].x)
 };
 
-__device__ __forceinline__ void qk_head_w32(const B* q, const B* k, const int2* meta, const float* inv,
+__device__ __forceinline__ void qk_head_w32(const B* q, const B* k, const int2* meta, const int* rope_pos, const float* inv,
                                             float qk_scale, float eps, int rows, int& row, int& h, bool& is_q,
                                             long long& base_at, int2& mt, float& v0, float& v1, float& v2, float& v3) {
     const int lane = threadIdx.x & 31, g = blockIdx.x * 4 + (threadIdx.x >> 5), q_total = rows * 32;
@@ -597,7 +598,8 @@ __device__ __forceinline__ void qk_head_w32(const B* q, const B* k, const int2* 
     const float inv_rms = rsqrtf(total / kHeadDim + eps), qks = is_q ? qk_scale : 1.f;
     v0 = (v0 * inv_rms) * qks; v1 = (v1 * inv_rms) * qks; v2 = (v2 * inv_rms) * qks; v3 = (v3 * inv_rms) * qks;
     if (inv) {
-        const float f0 = static_cast<float>(mt.x) * inv[lane], f1 = static_cast<float>(mt.x) * inv[lane + 32];
+        const int rpos = rope_pos ? rope_pos[row] : mt.x;
+        const float f0 = static_cast<float>(rpos) * inv[lane], f1 = static_cast<float>(rpos) * inv[lane + 32];
         const float c0 = cosf(f0), sn0 = sinf(f0), c1 = cosf(f1), sn1 = sinf(f1);
         const float o0 = v0 * c0 - v2 * sn0, o2 = v2 * c0 + v0 * sn0;
         const float o1 = v1 * c1 - v3 * sn1, o3 = v3 * c1 + v1 * sn1;
@@ -609,7 +611,7 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv(QkKvArgs a) {
     const int lane = threadIdx.x & 31;
     if (blockIdx.x * 4 + (threadIdx.x >> 5) >= a.rows * (32 + kKvHeads)) return;
     int row, h; bool is_q; long long base_at; int2 mt; float v0, v1, v2, v3;
-    qk_head_w32(a.q, a.k, a.meta, a.inv, a.qk_scale, a.eps, a.rows, row, h, is_q, base_at, mt, v0, v1, v2, v3);
+    qk_head_w32(a.q, a.k, a.meta, a.rope_pos, a.inv, a.qk_scale, a.eps, a.rows, row, h, is_q, base_at, mt, v0, v1, v2, v3);
     if (is_q) {
         B* dst = a.q_out + base_at;
         dst[lane] = B(v0); dst[lane + 32] = B(v1); dst[lane + 64] = B(v2); dst[lane + 96] = B(v3);
@@ -674,13 +676,14 @@ struct QkKvI8Args {
     int table_ld, wrap;
     unsigned count;
     int rows;
+    const int* rope_pos;  // optional [rows]: logical RoPE position (null: meta[row].x)
 };
 
 extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8Args a) {
     const int lane = threadIdx.x & 31;
     if (blockIdx.x * 4 + (threadIdx.x >> 5) >= a.rows * (32 + kKvHeads)) return;
     int row, h; bool is_q; long long base_at; int2 mt; float v0, v1, v2, v3;
-    qk_head_w32(a.q, a.k, a.meta, a.inv, a.qk_scale, a.eps, a.rows, row, h, is_q, base_at, mt, v0, v1, v2, v3);
+    qk_head_w32(a.q, a.k, a.meta, a.rope_pos, a.inv, a.qk_scale, a.eps, a.rows, row, h, is_q, base_at, mt, v0, v1, v2, v3);
     fwht128_w32(v0, v1, v2, v3, lane);
     if (is_q) {
         B* dst = a.q_out + base_at;
@@ -711,6 +714,59 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8
     a.vpool[base + kv_v_at(slot, lane + 64)] = quant_i8(w2, vinv);
     a.vpool[base + kv_v_at(slot, lane + 96)] = quant_i8(w3, vinv);
     if (lane == 0) a.vscale[base / kHeadDim + slot] = vamax / 127.f;
+}
+
+// Non-prefix tree KV compaction: copies up to 32 accepted slots src[j] -> dst[j] in ascending order across all layers.
+struct KvCompactArgs {
+    const uint64_t* kpools;
+    const uint64_t* vpools;
+    const uint64_t* kscales;
+    const uint64_t* vscales;
+    const unsigned* table;
+    int wrap;
+    unsigned count;
+    int moves;
+    int pad;
+    int dst[32];
+    int src[32];
+};
+
+extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_kv_compact_bf16(KvCompactArgs a) {
+    const int layer = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x;
+    B* kp = reinterpret_cast<B*>(a.kpools[layer]);
+    B* vp = reinterpret_cast<B*>(a.vpools[layer]);
+    for (int j = 0; j < a.moves; ++j) {
+        const int sp = a.src[j], dp = a.dst[j];
+        int spg = sp >> 6, dpg = dp >> 6;
+        if (a.wrap > 0) { spg %= a.wrap; dpg %= a.wrap; }
+        const long long sbase = (static_cast<long long>(kvh) * a.count + a.table[spg]) * (64 * kHeadDim);
+        const long long dbase = (static_cast<long long>(kvh) * a.count + a.table[dpg]) * (64 * kHeadDim);
+        const int sslot = sp & 63, dslot = dp & 63;
+        kp[dbase + kv_k_at(dslot, t)] = kp[sbase + kv_k_at(sslot, t)];
+        vp[dbase + kv_v_at(dslot, t)] = vp[sbase + kv_v_at(sslot, t)];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_kv_compact_i8(KvCompactArgs a) {
+    const int layer = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x;
+    int8_t* kp = reinterpret_cast<int8_t*>(a.kpools[layer]);
+    int8_t* vp = reinterpret_cast<int8_t*>(a.vpools[layer]);
+    float* ks = reinterpret_cast<float*>(a.kscales[layer]);
+    float* vs = reinterpret_cast<float*>(a.vscales[layer]);
+    for (int j = 0; j < a.moves; ++j) {
+        const int sp = a.src[j], dp = a.dst[j];
+        int spg = sp >> 6, dpg = dp >> 6;
+        if (a.wrap > 0) { spg %= a.wrap; dpg %= a.wrap; }
+        const long long sbase = (static_cast<long long>(kvh) * a.count + a.table[spg]) * (64 * kHeadDim);
+        const long long dbase = (static_cast<long long>(kvh) * a.count + a.table[dpg]) * (64 * kHeadDim);
+        const int sslot = sp & 63, dslot = dp & 63;
+        kp[dbase + kv_k_at(dslot, t)] = kp[sbase + kv_k_at(sslot, t)];
+        vp[dbase + kv_v_at(dslot, t)] = vp[sbase + kv_v_at(sslot, t)];
+        if (t == 0) {
+            ks[dbase / kHeadDim + dslot] = ks[sbase / kHeadDim + sslot];
+            vs[dbase / kHeadDim + dslot] = vs[sbase / kHeadDim + sslot];
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_snap_copy(uint8_t* stage, mg_text::SnapCopyBatch b) {

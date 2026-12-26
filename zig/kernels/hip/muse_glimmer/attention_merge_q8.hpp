@@ -12,11 +12,12 @@ __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
 // One wave (32 lanes) merges one head (128 dims = 4 contiguous floats/lane), optional 0-LDS WHT-128 and sigmoid gate.
 template <class F, bool WHT>
 __device__ __forceinline__ void merge_head4(const float* part_o, const float* part_ml, const RowMeta* meta,
-                                            const __bf16* gate, int g_ld, int window, int max_chunks, int row, int h,
-                                            int lane, float (&v)[4]) {
+                                            const int* rope_pos, const __bf16* gate, int g_ld, int window,
+                                            int max_chunks, int row, int h, int lane, float (&v)[4]) {
     const int d0 = lane * 4;
-    const int P = meta[row].pos;
-    const int n = row_chunks(P, window) - (F::merge_drop_last ? 1 : 0);
+    const int P = meta[row].pos, rp = rope_pos ? rope_pos[row] : P;
+    const int Ck = chunk_keys(P, window);
+    const int n = (P / Ck - row_lo(rp, window) / Ck + 1) - (F::merge_drop_last ? 1 : 0);
     const long long slot = (static_cast<long long>(row) * kHeads + h) * max_chunks;
     v[0] = 0.f;
     v[1] = 0.f;
@@ -97,7 +98,7 @@ template <class F, bool WHT = false>
 __device__ __forceinline__ void merge128(const MergeArgs& a) {
     const int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     float v[4];
-    merge_head4<F, WHT>(a.part_o, a.part_ml, a.meta, a.gate, a.g_ld, a.window, a.max_chunks, row, h, lane, v);
+    merge_head4<F, WHT>(a.part_o, a.part_ml, a.meta, a.rope_pos, a.gate, a.g_ld, a.window, a.max_chunks, row, h, lane, v);
     __bf16 ov[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) ov[k] = static_cast<__bf16>(v[k]);
@@ -113,7 +114,7 @@ __device__ __forceinline__ void merge256_q8(const MergeQ8Args& a) {
     const int hl = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blk * 2 + hl, d0 = lane * 4;
     float v[4];
-    merge_head4<F, WHT>(a.part_o, a.part_ml, a.meta, a.gate, a.g_ld, a.window, a.max_chunks, row, h, lane, v);
+    merge_head4<F, WHT>(a.part_o, a.part_ml, a.meta, a.rope_pos, a.gate, a.g_ld, a.window, a.max_chunks, row, h, lane, v);
     __shared__ float smax[2];
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll

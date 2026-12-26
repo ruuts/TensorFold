@@ -28,7 +28,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_row(QkKvArgs 
     const int2 mt = a.meta[row];
     if (a.inv) {
         if (tid < 64) {
-            const float f = static_cast<float>(mt.x) * a.inv[tid];
+            const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
+            const float f = static_cast<float>(rpos) * a.inv[tid];
             rc[tid] = cosf(f);
             rs[tid] = sinf(f);
         }
@@ -107,7 +108,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_i8_wht_row(Qk
     const int2 mt = a.meta[row];
     if (a.inv) {
         if (tid < 64) {
-            const float f = static_cast<float>(mt.x) * a.inv[tid];
+            const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
+            const float f = static_cast<float>(rpos) * a.inv[tid];
             rc[tid] = cosf(f);
             rs[tid] = sinf(f);
         }

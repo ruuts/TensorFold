@@ -39,19 +39,25 @@ pub const Scratch = struct {
     pub const round_meta_slot: usize = round_rows * 8;
     pub const round_meta_rows: usize = round_rows * 12;
     pub const round_meta_groups: usize = round_rows * 20;
-    pub const round_meta_bytes: usize = round_meta_groups + round_rows * @sizeOf(attn.Group);
+    pub const round_meta_rope_pos: usize = round_meta_groups + round_rows * @sizeOf(attn.Group);
+    pub const round_meta_tree_base: usize = round_meta_rope_pos + round_rows * 4;
+    pub const round_meta_tree_mask: usize = round_meta_tree_base + round_rows * 4;
+    pub const round_meta_bytes: usize = round_meta_tree_mask + round_rows * 8;
 
-    pub const MetaAddrs = struct { ids: u64, pos: u64, slot: u64, meta: u64, groups: u64 };
+    pub const MetaAddrs = struct { ids: u64, pos: u64, slot: u64, meta: u64, groups: u64, rope_pos: u64, tree_base: u64, tree_mask: u64 };
 
     /// Active metadata device addresses: contiguous `rmeta` block for decode/verify, chunk-sized arrays for prompts.
     pub fn metaAddrs(s: Scratch, prompt: bool) MetaAddrs {
-        if (prompt) return .{ .ids = s.ids, .pos = s.pos, .slot = s.slot, .meta = s.meta, .groups = s.groups };
+        if (prompt) return .{ .ids = s.ids, .pos = s.pos, .slot = s.slot, .meta = s.meta, .groups = s.groups, .rope_pos = 0, .tree_base = 0, .tree_mask = 0 };
         return .{
             .ids = s.rmeta,
             .pos = s.rmeta + round_meta_pos,
             .slot = s.rmeta + round_meta_slot,
             .meta = s.rmeta + round_meta_rows,
             .groups = s.rmeta + round_meta_groups,
+            .rope_pos = s.rmeta + round_meta_rope_pos,
+            .tree_base = s.rmeta + round_meta_tree_base,
+            .tree_mask = s.rmeta + round_meta_tree_mask,
         };
     }
 
@@ -147,6 +153,7 @@ pub const Round = struct {
     groups: u32 = 0,
     max_group: u32 = attn.group_rows,
     verify: bool = false,
+    tree: bool = false,
     chunks: [2]u32 = .{ 1, 1 },
     supers: [2]u32 = .{ 1, 1 },
     /// Past the partials: the rows run as `parts[0..subs]` (not graphed); each part's groups' first rows are its own.
@@ -180,6 +187,18 @@ pub fn plansFor(meta: []const attn.RowMeta, groups: []const attn.Group) struct {
         const w = kv.windowOf(kind);
         chunks[i] = attn.maxChunks(meta, w);
         supers[i] = attn.verifySupersForGroups(meta, groups, w);
+    }
+    return .{ chunks, supers, attn.maxGroupRows(groups) };
+}
+
+/// Exact chunk strides, verify super-blocks, and max group size for tree `groups`.
+pub fn plansForTree(meta: []const attn.RowMeta, rope: []const i32, base: []const i32, groups: []const attn.Group) struct { [2]u32, [2]u32, u32 } {
+    var chunks: [2]u32 = undefined;
+    var supers: [2]u32 = undefined;
+    inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
+        const w = kv.windowOf(kind);
+        chunks[i] = attn.maxChunksTree(meta, rope, w);
+        supers[i] = attn.verifySupersTreeForGroups(meta, base, groups, w);
     }
     return .{ chunks, supers, attn.maxGroupRows(groups) };
 }
@@ -307,20 +326,36 @@ test "muse_glimmer hip plan: a stream's fixed bytes are its ring, not its window
     try std.testing.expectEqual(@as(usize, 15), fitStreams(sixteen + minPages(4096) * kv.fullPageBytes() - 1, 1 << 20, 16, 4096, 0));
 }
 
-/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups [round_rows].
+/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups + tree metadata [round_rows].
 pub fn metaBytes(chunk: usize) usize {
-    return chunk * 20 + round_rows * @sizeOf(attn.Group);
+    return chunk * 20 + round_rows * (@sizeOf(attn.Group) + 16);
 }
 
-pub const Meta = struct { ids: []i32, pos: []i32, slot: []i32, rows: []attn.RowMeta, groups: []attn.Group };
+pub const Meta = struct {
+    ids: []i32,
+    pos: []i32,
+    slot: []i32,
+    rows: []attn.RowMeta,
+    groups: []attn.Group,
+    rope_pos: []i32,
+    tree_base: []i32,
+    tree_mask: []u64,
+};
 
 pub fn metaViews(host: []u8, chunk: usize) Meta {
+    const g_off = chunk * 20;
+    const rp_off = g_off + round_rows * @sizeOf(attn.Group);
+    const tb_off = rp_off + round_rows * 4;
+    const tm_off = tb_off + round_rows * 4;
     return .{
         .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
         .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
         .slot = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 8 ..][0 .. chunk * 4])),
         .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 12 ..][0 .. chunk * 8])),
-        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 20 ..][0 .. round_rows * 8])),
+        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[g_off..][0 .. round_rows * 8])),
+        .rope_pos = @alignCast(std.mem.bytesAsSlice(i32, host[rp_off..][0 .. round_rows * 4])),
+        .tree_base = @alignCast(std.mem.bytesAsSlice(i32, host[tb_off..][0 .. round_rows * 4])),
+        .tree_mask = @alignCast(std.mem.bytesAsSlice(u64, host[tm_off..][0 .. round_rows * 8])),
     };
 }
 

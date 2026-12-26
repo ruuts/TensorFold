@@ -25,7 +25,7 @@ pub const most_streams = 8;
 pub const most_rows = 256;
 
 pub const Costs = struct {
-    window: [16]Cost = undefined,
+    window: [64]Cost = undefined,
     windows: usize = 0,
     shared: [most_rows]Cost = undefined,
     shareds: usize = 0,
@@ -65,10 +65,27 @@ pub fn forwards(r: anytype, widest: usize, streams: usize, batch_rows: usize, ou
 /// `r.time(&.{w})` (one forward's mean ms) of a lone window of each width to `widest` rows, pooled across tile steps.
 pub fn windows(r: anytype, widest: usize, out: *Costs) !void {
     out.windows = 0;
-    for (1..out.window.len + 1) |w| {
-        if (w > widest) break;
+    const cap = @min(widest, out.window.len);
+    const exact_hi = @min(cap, 16);
+    for (1..exact_hi + 1) |w| {
         out.window[out.windows] = .{ .width = @intCast(w), .ms = try r.time(&.{w}) };
         out.windows += 1;
+    }
+    if (cap > 16) {
+        var prev_w: usize = 16;
+        var prev_ms: f64 = out.window[15].ms;
+        while (prev_w < cap) {
+            const next_w = @min(cap, prev_w + 4);
+            const next_ms = try r.time(&.{next_w});
+            const span: f64 = @floatFromInt(next_w - prev_w);
+            for (prev_w + 1..next_w + 1) |w| {
+                const frac = @as(f64, @floatFromInt(w - prev_w)) / span;
+                out.window[out.windows] = .{ .width = @intCast(w), .ms = prev_ms + frac * (next_ms - prev_ms) };
+                out.windows += 1;
+            }
+            prev_w = next_w;
+            prev_ms = next_ms;
+        }
     }
     poolWindowRows(out.window[0..out.windows]);
 }
@@ -76,9 +93,9 @@ pub fn windows(r: anytype, widest: usize, out: *Costs) !void {
 /// Pools rising added-row ms within each 4-row regime so a tile step never prices an earlier draft under a later one.
 pub fn poolWindowRows(ws: []Cost) void {
     if (ws.len <= 2) return;
-    std.debug.assert(ws.len <= 16);
-    var sums: [16]f64 = undefined;
-    var counts: [16]f64 = undefined;
+    std.debug.assert(ws.len <= 64);
+    var sums: [64]f64 = undefined;
+    var counts: [64]f64 = undefined;
     var m: usize = 0;
     var first: usize = 0;
     for (ws[0 .. ws.len - 1], ws[1..], 2..) |a, b, r| {

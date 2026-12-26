@@ -195,7 +195,10 @@ pub fn settle(h: anytype, lane: anytype) !void {
 /// Before a draft: the rows the request names kept, or every pending row.
 pub fn keepFor(h: anytype, lane: anytype, r: be.DraftRequest) !void {
     if (lane.pending == null) return;
-    if (r.rows) |kept| try h.keepRows(lane, kept.len) else try settle(h, lane);
+    if (r.rows) |kept| {
+        if (comptime @hasDecl(@TypeOf(h.*), "keepPath")) return h.keepPath(lane, kept);
+        return h.keepRows(lane, kept.len);
+    } else try settle(h, lane);
 }
 
 /// The lane core's backend over family `F`: its `streams`, `tp`, `e.ctx` and `F.Lane`, and the hooks `vtable` calls.
@@ -358,17 +361,22 @@ pub fn Backend(comptime F: type) type {
             try h.verify(windows, out);
         }
 
-        /// Keep each stream's accepted prefix: its length, and the state after its last kept row.
+        /// Keep each stream's accepted prefix or tree path: its length, and the state after its last kept row.
         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
             const h = of(ptr);
             const began = nowNs();
             defer h.streams.timed(1, began);
             for (windows, paths) |w, path| {
                 const lane = try h.streams.get(w.stream);
-                for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
-                // the draft request of the same round may have kept these rows already
-                if (lane.pending == null) continue;
-                try h.keepRows(lane, path.len);
+                if (comptime @hasDecl(F, "keepPath")) {
+                    if (lane.pending == null) continue;
+                    try h.keepPath(lane, path);
+                } else {
+                    for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
+                    // the draft request of the same round may have kept these rows already
+                    if (lane.pending == null) continue;
+                    try h.keepRows(lane, path.len);
+                }
             }
             try h.flush();
         }

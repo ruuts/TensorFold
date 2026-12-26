@@ -169,6 +169,8 @@ pub const Taps = struct {
             .taps = &t.spec,
             .graphs = t.e.graphs_on,
             .prior = &prior,
+            // Best-first draft trees up to 63 nodes (64 verify rows; override via TF_DRAFT_NODES / TF_NO_TREES).
+            .tree_nodes = 63,
             // the assistant's noise block is always 16 rows: a shorter one changes even its first drafts
             .full_block = true,
         };

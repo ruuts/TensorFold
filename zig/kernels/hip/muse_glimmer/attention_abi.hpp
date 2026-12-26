@@ -60,6 +60,9 @@ struct DecodeArgs {
     int window, max_chunks;
     float scale_log2;
     int pad;
+    const uint64_t* tree_mask;  // optional [rows]: ancestor bitmask relative to tree_base[row] (null: causal chain)
+    const int* tree_base;       // optional [rows]: tree root KV slot p0
+    const int* rope_pos;        // optional [rows]: logical RoPE position (null: meta[row].pos)
 };
 
 struct MergeArgs {
@@ -69,6 +72,7 @@ struct MergeArgs {
     const __bf16* gate;  // optional [rows][g_ld]
     __bf16* out;         // [rows][o_ld]
     int g_ld, o_ld, window, max_chunks;
+    const int* rope_pos;  // optional [rows]: logical RoPE position for tree chunk count
 };
 
 struct MergeQ8Args {
@@ -79,6 +83,7 @@ struct MergeQ8Args {
     uint8_t* xq;         // [rows][4096] e4m3
     float* xsc;          // [16][rows] f32 block-256 scales
     int g_ld, window, max_chunks, rows;
+    const int* rope_pos;  // optional [rows]: logical RoPE position for tree chunk count
 };
 
 struct DecodeQ8Args {
@@ -97,6 +102,9 @@ struct DecodeQ8Args {
     unsigned count;
     int window, rows;
     float scale_log2;
+    const uint64_t* tree_mask;  // optional [rows]: ancestor bitmask relative to tree_base[row] (null: causal chain)
+    const int* tree_base;       // optional [rows]: tree root KV slot p0
+    const int* rope_pos;        // optional [rows]: logical RoPE position (null: meta[row].pos)
 };
 
 struct KvWriteArgs {

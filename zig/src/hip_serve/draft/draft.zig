@@ -103,9 +103,10 @@ pub const Draft = struct {
     step_ms: f64 = 1.0,
     /// Best-first tree nodes grown per hold (0: linear chain mode or TF_NO_TREES=1).
     tree_nodes: usize = 0,
-    /// Empirical landing calibration for grown tree nodes.
+    /// Empirical landing calibration for grown tree nodes (separate tables for lone vs shared tree scales).
     landing: select.Landing = .{},
-    costs: [16]lanes.config.Cost = undefined,
+    landing_shared: select.Landing = .{},
+    costs: [64]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
     holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
@@ -120,7 +121,9 @@ pub const Draft = struct {
     /// Effective tree node budget for `target_nodes`, strictly validating TF_NO_TREES and TF_DRAFT_NODES.
     pub fn treeNodesFor(target_nodes: usize) !usize {
         const no_trees = try platform.environment.read(bool, "TF_NO_TREES", false);
-        return if (target_nodes > 0) @min(target_nodes, try select.nodes(context.most_held + 1, no_trees)) else 0;
+        if (no_trees or target_nodes == 0) return 0;
+        if (std.c.getenv("TF_DRAFT_NODES") == null) return @min(target_nodes, 63);
+        return @min(target_nodes, try select.nodes(context.most_held + 1, no_trees));
     }
 
     /// The drafter of `dir` on target `src`, whose taps must already be the drafter's; frames of `streams` at most.
@@ -465,6 +468,7 @@ pub const Draft = struct {
             .window_costs = costs,
             .lane_costs = costs,
             .tree_nodes = @intCast(d.tree_nodes),
+            .shared_cap = if (d.tree_nodes > 0) 15 else 0,
             .chances = d.tree_nodes == 0,
             .slack = if (d.tree_nodes == 0 and d.t.full_block) @intCast(d.c.block - 1) else 0,
             .hold_costs = d.holds[0..d.n_holds],
@@ -496,7 +500,8 @@ pub const Draft = struct {
                 var prefix: [context.most_held + 1]u32 = undefined;
                 for (prefix[0..@min(it.follow.len, prefix.len)], 0..) |*x, i| x.* = @intCast(i);
                 const kept = it.rows orelse prefix[0..@min(it.follow.len, prefix.len)];
-                d.landing.observeTree(it.stream.sampling != null, o.ctx.parents[0..o.ctx.grown], o.ctx.own[0..o.ctx.grown], it.offered, kept);
+                const land = if (o.ctx.shared_tree) &d.landing_shared else &d.landing;
+                land.observeTree(it.stream.sampling != null, o.ctx.parents[0..o.ctx.grown], o.ctx.own[0..o.ctx.grown], it.offered, kept);
             }
             o.ctx.grown = 0;
             const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
@@ -552,8 +557,9 @@ pub const Draft = struct {
         if (owned.ctx.grown > 0) {
             if (out.len > owned.ctx.grown) return false;
             const sampled = s.sampling != null;
+            const land = if (owned.ctx.shared_tree) &d.landing_shared else &d.landing;
             for (out, owned.ctx.parents[0..out.len], owned.ctx.own[0..out.len]) |*o, parent, own| {
-                o.* = d.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
+                o.* = land.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
             }
             return true;
         }

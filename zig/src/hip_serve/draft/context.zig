@@ -6,8 +6,8 @@ const shortlist = @import("shortlist.zig");
 
 pub const Segment = hip.draft_ops.Segment;
 
-/// Drafts a stream holds at most: a block of 16, the ring's padded block (config.ringRows), but its pending row.
-pub const most_held = 15;
+/// Drafts a stream holds at most: up to 63 tree nodes (64-row verify window including the pending root).
+pub const most_held = 63;
 
 /// A stream's context: its layers' key/value ring (device address) over [begin, end), and the chain or tree held.
 pub const Ctx = struct {
@@ -21,6 +21,7 @@ pub const Ctx = struct {
     parents: [most_held]i32 = undefined,
     own: [most_held]f64 = undefined,
     grown: usize = 0,
+    shared_tree: bool = false,
     widen: shortlist.WidenTracker = .{},
 
     /// The context emptied, its ring kept.

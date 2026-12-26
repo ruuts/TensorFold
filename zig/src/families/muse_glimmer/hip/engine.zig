@@ -30,6 +30,8 @@ pub const Segment = struct {
     slot: usize,
     tokens: []const u32,
     p0: usize,
+    /// Optional tree parent links [tokens.len] (-1 at root, 0 <= parents[r] < r); null: linear chain.
+    parents: ?[]const i32 = null,
     /// Image rows (bf16 [n, hidden], already normed) replacing placeholder rows after the embedding norm.
     splice: ?Splice = null,
 };
@@ -386,12 +388,53 @@ pub const Engine = struct {
             e.meta_used[idx] = true;
             return;
         }
+        var any_tree = false;
+        for (segments) |s| if (s.parents != null) {
+            any_tree = true;
+            break;
+        };
+        if (any_tree) {
+            var off: usize = 0;
+            for (segments) |s| {
+                const n_seg = s.tokens.len;
+                if (n_seg > 64) return error.Invalid;
+                var depths: [64]usize = undefined;
+                var masks: [64]u64 = undefined;
+                if (s.parents) |ps| {
+                    if (ps.len != n_seg or ps[0] != -1) return error.Invalid;
+                    depths[0] = 0;
+                    masks[0] = 1;
+                    for (1..n_seg) |r| {
+                        const p = ps[r];
+                        if (p < 0 or p >= @as(i32, @intCast(r))) return error.Invalid;
+                        const pu: usize = @intCast(p);
+                        depths[r] = depths[pu] + 1;
+                        masks[r] = masks[pu] | (@as(u64, 1) << @intCast(r));
+                    }
+                } else {
+                    for (0..n_seg) |r| {
+                        depths[r] = r;
+                        masks[r] = if (r == 63) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(r + 1)) - 1;
+                    }
+                }
+                for (0..n_seg) |r| {
+                    m.rope_pos[off + r] = @intCast(s.p0 + depths[r]);
+                    m.tree_base[off + r] = @intCast(s.p0);
+                    m.tree_mask[off + r] = masks[r];
+                }
+                off += n_seg;
+            }
+        }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
-        e.round = .{ .groups = @intCast(n), .verify = n < rows };
-        e.round.chunks, e.round.supers, e.round.max_group = plan.plansFor(m.rows[0..rows], m.groups[0..n]);
+        e.round = .{ .groups = @intCast(n), .verify = n < rows, .tree = any_tree };
+        e.round.chunks, e.round.supers, e.round.max_group = if (any_tree)
+            plan.plansForTree(m.rows[0..rows], m.rope_pos[0..rows], m.tree_base[0..rows], m.groups[0..n])
+        else
+            plan.plansFor(m.rows[0..rows], m.groups[0..n]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.rmeta), h, Scratch.round_meta_groups + n * 8, e.stream.handle));
+        const copy_len = if (any_tree) Scratch.round_meta_tree_mask + rows * 8 else Scratch.round_meta_groups + n * 8;
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.rmeta), h, copy_len, e.stream.handle));
         try check(&e.driver, e.driver.api.hipEventRecord(e.meta_done[idx], e.stream.handle));
         e.meta_used[idx] = true;
     }
@@ -405,9 +448,10 @@ pub const Engine = struct {
         const cfg = &e.w.config;
         const tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind);
         const table_ld: c_int = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind));
+        const rp = if (!prompt and e.round.tree) ma.rope_pos else 0;
         switch (pool.cache) {
-            .bf16 => return e.ops.qkKv(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = ma.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count }, rows),
-            .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = ma.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .kscale = pool.kscale, .vscale = pool.vscale, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count }, rows),
+            .bf16 => return e.ops.qkKv(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = ma.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count, .rope_pos = rp }, rows),
+            .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = ma.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .kscale = pool.kscale, .vscale = pool.vscale, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count, .rope_pos = rp }, rows),
             .fp8 => {
                 try e.ops.qk(e.stream, d.q, d.k, ma.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
                 const w: attn.Write = .{ .k = d.k, .v = d.v, .meta = ma.meta, .tables = tables, .table_ld = @intCast(e.kv.plan.ld(kind)), .rows = @intCast(rows) };
@@ -447,7 +491,20 @@ pub const Engine = struct {
         // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
             const q = @as(u64, p.r0) * c.q_width * 2;
-            const r: attn.Rows = .{ .q = d.qn + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+            const r: attn.Rows = .{
+                .q = d.qn + q,
+                .meta = ma.meta + @as(u64, p.r0) * 8,
+                .tables = table,
+                .table_ld = ld,
+                .rows = p.r1 - p.r0,
+                .window = window,
+                .max_chunks = p.chunks[k],
+                .part_o = d.part_o,
+                .part_ml = d.part_ml,
+                .tree_mask = if (e.round.tree) ma.tree_mask + @as(u64, p.r0) * 8 else 0,
+                .tree_base = if (e.round.tree) ma.tree_base + @as(u64, p.r0) * 4 else 0,
+                .rope_pos = if (e.round.tree) ma.rope_pos + @as(u64, p.r0) * 4 else 0,
+            };
             const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
             if (is_verify and p.chunks[k] == 1 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
@@ -488,6 +545,7 @@ pub const Engine = struct {
                 .chunks = .{ 0, 0 },
                 .supers = .{ 0, 0 },
                 .taps = e.taps != null,
+                .tree = false,
                 .prompt = true,
                 .slot = @intCast(slot),
             };
@@ -500,6 +558,7 @@ pub const Engine = struct {
             .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
             .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
             .taps = e.taps != null,
+            .tree = e.round.tree,
             .prompt = false,
             .slot = 0,
         };
@@ -715,7 +774,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16 };
+const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool, tree: bool, prompt: bool, slot: u16 };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
 fn hasSplice(segments: []const Segment) bool {
