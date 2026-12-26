@@ -60,6 +60,8 @@ pub const Hip = struct {
     tower: ?*vision.Tower = null,
     /// Kept prompt states (snap.zig); the host reads it only when the budget is above 0.
     store: pc.Store,
+    /// Reusable pinned host buffers for zero-stall USB4 snapshot saves.
+    snap_pool: snap.HostPool = .{},
     /// The drafter's tap rings, when --drafter loaded one.
     taps: ?*mdraft.Taps = null,
     /// Disk prompt-cache identity facts, set when `kept` offers the states.
@@ -80,15 +82,18 @@ pub const Hip = struct {
         @memset(taken, false);
         h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes) };
         if (e.cache_slots > 0) h.store.most = e.cache_slots;
+        if (e.cache_bytes > 0) h.snap_pool.prewarm(&e.driver, e.cache_bytes);
         return h;
     }
 
     pub fn deinit(h: *Hip) void {
+        h.e.syncSnapHost();
         var it = h.streams.map.valueIterator();
         while (it.next()) |lane| h.release(lane.*);
         const rows = h.store.disk;
         h.store.deinit();
         if (rows) |r| r.deinit();
+        h.snap_pool.deinit();
         h.streams.deinit();
         h.tp.deinit();
         h.gpa.free(h.taken);
@@ -173,6 +178,7 @@ pub const Hip = struct {
             h.e.kv.wide_slot = null;
             h.e.kv.wide_dirty = false;
         }
+        h.e.waitSnap() catch {};
         const stage = if (h.e.sized) h.e.scratch.h else 0;
         const stage_bytes: usize = if (h.e.sized and h.e.scratch.logits > h.e.scratch.h) @intCast(h.e.scratch.logits - h.e.scratch.h) else 0;
         snap.restoreStaged(&h.e.ops, stage, stage_bytes, h.e.stream, &h.e.kv, slot, h.tapRing(slot), k) catch |err| {
@@ -278,10 +284,10 @@ pub const Hip = struct {
         const logits = (try h.e.forward(&.{h.segment(lane, prompt, at, prompt.len, &spans)}, true, 1)).?;
         lane.len = prompt.len;
         h.clearImages(lane);
-        if (std.mem.indexOfScalar(u32, lane.stream.reuse.marks, @intCast(prompt.len)) != null) try h.keepCut(lane, prompt, prompt.len);
         var token: [1]u32 = undefined;
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
+        if (std.mem.indexOfScalar(u32, lane.stream.reuse.marks, @intCast(prompt.len)) != null) try h.keepCut(lane, prompt, prompt.len);
         return token[0];
     }
 
@@ -377,10 +383,28 @@ pub const Hip = struct {
         const h = of(ptr);
         const lane = try h.streams.get(@ptrCast(@alignCast(owner orelse return error.UnknownStream)));
         if (lane.len != at) return error.NotAtMark;
+        try h.e.waitSnap();
         if (h.e.kv.wide_dirty and h.e.kv.wide_slot == lane.slot) try h.e.kv.flushWide(h.e.stream);
         const stage = if (h.e.sized) h.e.scratch.h else 0;
         const stage_bytes: usize = if (h.e.sized and h.e.scratch.logits > h.e.scratch.h) @intCast(h.e.scratch.logits - h.e.scratch.h) else 0;
-        return @ptrCast(try snap.saveStaged(h.gpa, &h.e.driver, &h.e.ops, stage, stage_bytes, h.e.stream, &h.e.kv, lane.slot, h.tapRing(lane.slot), at));
+        const saved = try snap.saveStagedAsync(
+            h.gpa,
+            &h.e.driver,
+            &h.e.ops,
+            stage,
+            stage_bytes,
+            h.e.stream,
+            h.e.copy_stream,
+            h.e.snap_ready,
+            h.e.snap_done,
+            &h.snap_pool,
+            &h.e.kv,
+            lane.slot,
+            h.tapRing(lane.slot),
+            at,
+            &h.e.snap_inflight,
+        );
+        return @ptrCast(saved);
     }
 
     fn snapRestore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
@@ -389,10 +413,11 @@ pub const Hip = struct {
 
     fn snapDrop(ptr: *anyopaque, saved: pc.Saved) void {
         const h = of(ptr);
-        // a save or restore of it may still be on the stream
+        // a save or restore of it may still be on compute or copy stream
         glue.bind(&h.e.ctx);
+        h.e.syncSnapHost();
         h.e.stream.synchronize() catch {};
-        snap.drop(h.gpa, @ptrCast(@alignCast(saved)));
+        snap.dropPooled(h.gpa, &h.snap_pool, @ptrCast(@alignCast(saved)), h.e.cache_bytes);
     }
 
     const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop, .rows = &image };
@@ -407,6 +432,7 @@ pub const Hip = struct {
     fn imageCopy(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, host: []u8, out: bool) !void {
         const h = of(ptr);
         glue.bind(&h.e.ctx);
+        h.e.syncSnapHost();
         try disk.copy(h.e.stream, @ptrCast(@alignCast(saved)), ranges, host, out);
     }
 

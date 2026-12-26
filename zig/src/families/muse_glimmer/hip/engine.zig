@@ -57,6 +57,10 @@ pub const Engine = struct {
     driver: hip.Runtime,
     ctx: hip.Context,
     stream: hip.Stream,
+    copy_stream: hip.Stream,
+    snap_ready: hip.abi.Event = null,
+    snap_done: hip.abi.Event = null,
+    snap_inflight: bool = false,
     blas: hip.blas.Blas,
     ops: ops.Ops,
     w: wts.Weights,
@@ -116,6 +120,9 @@ pub const Engine = struct {
         e.graphs = Graphs.init(a);
         errdefer e.graphs.deinit();
         e.graphs_on = dev.policy.graphsOn();
+        e.snap_ready = null;
+        e.snap_done = null;
+        e.snap_inflight = false;
         e.driver = try hip.Runtime.open();
         errdefer e.driver.close();
         _ = try hip.Device.kernelCaps(&e.driver, dev.index);
@@ -123,6 +130,12 @@ pub const Engine = struct {
         errdefer e.ctx.deinit();
         e.stream = try hip.Stream.init(&e.driver);
         errdefer e.stream.deinit();
+        e.copy_stream = try hip.Stream.init(&e.driver);
+        errdefer e.copy_stream.deinit();
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.snap_ready, hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.snap_ready);
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.snap_done, hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.snap_done);
         e.blas = try hip.blas.Blas.open(e.stream);
         errdefer e.blas.close();
         e.ops = try ops.Ops.load(&e.driver, dev.index);
@@ -203,6 +216,7 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.ctx.makeCurrent() catch {};
+        e.syncSnapHost();
         e.stream.synchronize() catch {};
         if (e.graphs.rounds > 0) {
             std.log.info("muse_glimmer HIP graphs: captured={d} replayed={d} rounds={d}", .{ e.graphs.captured, e.graphs.replayed, e.graphs.rounds });
@@ -224,10 +238,27 @@ pub const Engine = struct {
         e.w.deinit();
         e.ops.unload();
         e.blas.close();
+        if (e.snap_done != null) _ = e.driver.api.hipEventDestroy(e.snap_done);
+        if (e.snap_ready != null) _ = e.driver.api.hipEventDestroy(e.snap_ready);
+        e.copy_stream.deinit();
         e.stream.deinit();
         e.ctx.deinit();
         e.driver.close();
         e.gpa.destroy(e);
+    }
+
+    /// GPU-side wait so compute on `e.stream` never overwrites `scratch.h` while `copy_stream` is still reading it.
+    pub fn waitSnap(e: *Engine) !void {
+        if (!e.snap_inflight) return;
+        try check(&e.driver, e.driver.api.hipStreamWaitEvent(e.stream.handle, e.snap_done, 0));
+        e.snap_inflight = false;
+    }
+
+    /// Host-side wait so a pooled/freed snapshot buffer is never recycled before `copy_stream` finishes writing it.
+    pub fn syncSnapHost(e: *Engine) void {
+        if (!e.snap_inflight) return;
+        _ = e.driver.api.hipEventSynchronize(e.snap_done);
+        e.snap_inflight = false;
     }
 
     /// Streams the pages were planned for: one page table row each.
@@ -713,6 +744,7 @@ pub const Engine = struct {
         const rows = try e.validate(segments, prompt);
         if (heads > rows or heads > round_rows) return error.Invalid;
         if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
+        try e.waitSnap();
         const do_argmax = !prompt and heads > 0 and argmax;
         const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
         try e.uploadMeta(segments, rows, prompt, use_wide);

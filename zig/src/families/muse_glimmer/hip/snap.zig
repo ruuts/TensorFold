@@ -66,6 +66,8 @@ pub const Saved = struct {
     at: u32,
     len: usize,
     buf: hip.HostBuffer,
+    arena_off: ?usize = null,
+    arena_cap: usize = 0,
 };
 
 /// Where a copy goes: out of the pools into a state (`save`), or back (`restore`).
@@ -145,6 +147,106 @@ pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k
     const saved = try blank(gpa, r, at, ring.row);
     errdefer drop(gpa, saved);
     try each(k, slot, ring, at, Host{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+    return saved;
+}
+
+/// Pre-pinned contiguous host arena with coalescing free-list: eliminates ~400-1100 ms lazy hipHostMalloc stalls over USB4.
+pub const HostPool = struct {
+    const max_spans = 256;
+    const align_bytes: usize = 4096;
+    const FreeSpan = struct { off: usize, len: usize };
+
+    backing: ?hip.HostBuffer = null,
+    free_spans: [max_spans]FreeSpan = undefined,
+    free_len: usize = 0,
+
+    pub fn deinit(p: *HostPool) void {
+        if (p.backing) |*b| b.free();
+        p.backing = null;
+        p.free_len = 0;
+    }
+
+    /// Pre-pins one contiguous host slab matching `budget_bytes` (capped at 4 GiB) once at startup.
+    pub fn prewarm(p: *HostPool, r: *const hip.Runtime, budget_bytes: usize) void {
+        if (budget_bytes < (64 << 20) or p.backing != null) return;
+        const cap_bytes = @min(budget_bytes, @as(usize, 4) << 30);
+        // Back off smoothly if host RAM is tight.
+        var try_bytes = cap_bytes;
+        while (try_bytes >= (256 << 20)) : (try_bytes /= 2) {
+            if (hip.HostBuffer.alloc(r, try_bytes)) |buf| {
+                p.backing = buf;
+                p.free_spans[0] = .{ .off = 0, .len = buf.bytes.len };
+                p.free_len = 1;
+                return;
+            } else |_| {}
+        }
+    }
+
+    pub const Lease = struct { buf: hip.HostBuffer, off: ?usize, cap: usize };
+
+    pub fn acquire(p: *HostPool, r: *const hip.Runtime, need: usize) !Lease {
+        const want = std.mem.alignForward(usize, @max(need, 256), align_bytes);
+        if (p.backing) |b| {
+            var best: ?usize = null;
+            for (p.free_spans[0..p.free_len], 0..) |sp, i| {
+                if (sp.len >= want and (best == null or sp.len < p.free_spans[best.?].len)) best = i;
+            }
+            if (best) |idx| {
+                const sp = p.free_spans[idx];
+                const off = sp.off;
+                if (sp.len == want) {
+                    p.free_len -= 1;
+                    for (idx..p.free_len) |k| p.free_spans[k] = p.free_spans[k + 1];
+                } else {
+                    p.free_spans[idx] = .{ .off = off + want, .len = sp.len - want };
+                }
+                return .{ .buf = .{ .r = b.r, .bytes = b.bytes[off .. off + want] }, .off = off, .cap = want };
+            }
+        }
+        const standalone = try hip.HostBuffer.alloc(r, @max(need, 256));
+        return .{ .buf = standalone, .off = null, .cap = 0 };
+    }
+
+    pub fn release(p: *HostPool, saved: *Saved) void {
+        const off = saved.arena_off orelse {
+            saved.buf.free();
+            return;
+        };
+        const len = saved.arena_cap;
+        if (p.backing == null or len == 0) return;
+        // Insert sorted by offset and coalesce adjacent spans.
+        var pos: usize = 0;
+        while (pos < p.free_len and p.free_spans[pos].off < off) : (pos += 1) {}
+        const merge_prev = pos > 0 and p.free_spans[pos - 1].off + p.free_spans[pos - 1].len == off;
+        const merge_next = pos < p.free_len and off + len == p.free_spans[pos].off;
+        if (merge_prev and merge_next) {
+            p.free_spans[pos - 1].len += len + p.free_spans[pos].len;
+            p.free_len -= 1;
+            for (pos..p.free_len) |k| p.free_spans[k] = p.free_spans[k + 1];
+        } else if (merge_prev) {
+            p.free_spans[pos - 1].len += len;
+        } else if (merge_next) {
+            p.free_spans[pos].off = off;
+            p.free_spans[pos].len += len;
+        } else if (p.free_len < max_spans) {
+            var k = p.free_len;
+            while (k > pos) : (k -= 1) p.free_spans[k] = p.free_spans[k - 1];
+            p.free_spans[pos] = .{ .off = off, .len = len };
+            p.free_len += 1;
+        }
+    }
+};
+
+/// An empty state at `at`, sub-allocated from the pre-pinned host arena when available.
+pub fn blankPooled(gpa: std.mem.Allocator, r: *const hip.Runtime, pool: *HostPool, at: u32, tap_row: usize) !*Saved {
+    const len: usize = @intCast(bytes(at, tap_row));
+    const lease = try pool.acquire(r, len);
+    errdefer {
+        var tmp: Saved = .{ .at = at, .len = len, .buf = lease.buf, .arena_off = lease.off, .arena_cap = lease.cap };
+        pool.release(&tmp);
+    }
+    const saved = try gpa.create(Saved);
+    saved.* = .{ .at = at, .len = len, .buf = lease.buf, .arena_off = lease.off, .arena_cap = lease.cap };
     return saved;
 }
 
@@ -298,6 +400,106 @@ pub fn saveStaged(gpa: std.mem.Allocator, r: *const hip.Runtime, ops: *const mg_
     return saved;
 }
 
+/// Async staged save: gathers KV on `compute_stream`, then runs USB4 D2H copies on `copy_stream` overlapped with TTFT/drafting.
+pub fn saveStagedAsync(
+    gpa: std.mem.Allocator,
+    r: *const hip.Runtime,
+    ops: *const mg_ops.Ops,
+    stage: u64,
+    stage_bytes: usize,
+    compute_stream: hip.Stream,
+    copy_stream: hip.Stream,
+    ready_ev: hip.abi.Event,
+    done_ev: hip.abi.Event,
+    pool: *HostPool,
+    k: *const kv.Kv,
+    slot: usize,
+    ring: TapRing,
+    at: u32,
+    inflight: *bool,
+) !*Saved {
+    const kv_len: usize = @intCast(bytes(at, 0));
+    if (stage == 0 or stage_bytes == 0 or kv_len == 0 or kv_len > stage_bytes or kv_len > std.math.maxInt(u32)) {
+        const saved = try blankPooled(gpa, r, pool, at, ring.row);
+        errdefer dropPooled(gpa, pool, saved, std.math.maxInt(usize));
+        var ctx: StagedCtx = .{
+            .ops = ops,
+            .stage = stage,
+            .stage_bytes = stage_bytes,
+            .bulk_kv = false,
+            .kv_len = kv_len,
+            .buf = saved.buf,
+            .way = .save,
+            .stream = compute_stream,
+            .pools = k,
+        };
+        try each(k, slot, ring, at, &ctx, StagedCtx.visit);
+        try ctx.flush();
+        return saved;
+    }
+    const saved = try blankPooled(gpa, r, pool, at, ring.row);
+    errdefer dropPooled(gpa, pool, saved, std.math.maxInt(usize));
+    // 1) Gather all KV pages into contiguous `stage` on compute_stream (tap copies wait until copy_stream).
+    const GatherOnly = struct {
+        ops: *const mg_ops.Ops,
+        stage: u64,
+        kv_len: usize,
+        stream: hip.Stream,
+        pools: *const kv.Kv,
+        batch: mg_ops.SnapCopyBatch = .{},
+
+        fn flush(g: *@This()) !void {
+            if (g.batch.count == 0) return;
+            g.batch.way = 1;
+            try g.ops.snapCopy(g.stream, g.stage, g.batch);
+            g.batch.count = 0;
+        }
+
+        fn visit(g: *@This(), cp: Copy) anyerror!void {
+            switch (cp.dev) {
+                .pool => |x| {
+                    if (cp.off + cp.len > g.kv_len) return error.PastSaved;
+                    if (g.batch.count == mg_ops.snap_copy_max) try g.flush();
+                    const idx: usize = @intCast(g.batch.count);
+                    g.batch.items[idx] = .{ .dev = g.pools.pools[x.layer].base() + x.at, .off = @intCast(cp.off), .len = @intCast(cp.len) };
+                    g.batch.count += 1;
+                },
+                .tap => {},
+            }
+        }
+    };
+    var gctx: GatherOnly = .{ .ops = ops, .stage = stage, .kv_len = kv_len, .stream = compute_stream, .pools = k };
+    try each(k, slot, ring, at, &gctx, GatherOnly.visit);
+    try gctx.flush();
+
+    // 2) Hand off USB4 D2H (bulk KV from `stage` + tap ring slices) to `copy_stream`.
+    try hip.runtime.check(r.api.hipEventRecord(ready_ev, compute_stream.handle));
+    try hip.runtime.check(r.api.hipStreamWaitEvent(copy_stream.handle, ready_ev, 0));
+    try hip.runtime.check(r.api.hipMemcpyDtoHAsync(saved.buf.bytes.ptr, @ptrFromInt(stage), kv_len, copy_stream.handle));
+    if (ring.row != 0) {
+        var off: usize = kv_len;
+        var p = at - taps(at);
+        while (p < at) {
+            const from = p % ring.rows;
+            const n = @min(at - p, ring.rows - from);
+            const len = n * ring.row;
+            if (off + len > saved.buf.bytes.len) return error.PastSaved;
+            try hip.runtime.check(r.api.hipMemcpyDtoHAsync(saved.buf.bytes[off..].ptr, @ptrFromInt(ring.base + from * ring.row), len, copy_stream.handle));
+            off += len;
+            p += n;
+        }
+    }
+    try hip.runtime.check(r.api.hipEventRecord(done_ev, copy_stream.handle));
+    inflight.* = true;
+    return saved;
+}
+
+/// The state freed, returning its slice to the pre-pinned `pool` arena or freeing standalone storage.
+pub fn dropPooled(gpa: std.mem.Allocator, pool: *HostPool, saved: *Saved, _: usize) void {
+    pool.release(saved);
+    gpa.destroy(saved);
+}
+
 /// The state freed; copies into or out of it on any stream have finished.
 pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
     saved.buf.free();
@@ -398,4 +600,31 @@ test "muse_glimmer hip snap: host copies compile for the device" {
     _ = &save;
     _ = &restore;
     _ = &blank;
+}
+
+test "muse_glimmer hip snap: HostPool sub-allocates aligned slices and coalesces freed spans" {
+    var backing_mem: [64 * 1024]u8 align(4096) = undefined;
+    var pool: HostPool = .{};
+    pool.backing = .{ .r = undefined, .bytes = &backing_mem };
+    pool.free_spans[0] = .{ .off = 0, .len = backing_mem.len };
+    pool.free_len = 1;
+
+    const a = try pool.acquire(undefined, 5000);
+    const b = try pool.acquire(undefined, 9000);
+    const c_lease = try pool.acquire(undefined, 4096);
+    try testing.expectEqual(@as(?usize, 0), a.off);
+    try testing.expectEqual(@as(usize, 8192), a.cap);
+    try testing.expectEqual(@as(?usize, 8192), b.off);
+    try testing.expectEqual(@as(usize, 12288), b.cap);
+    try testing.expectEqual(@as(?usize, 20480), c_lease.off);
+
+    var sa: Saved = .{ .at = 1, .len = 5000, .buf = a.buf, .arena_off = a.off, .arena_cap = a.cap };
+    var sb: Saved = .{ .at = 2, .len = 9000, .buf = b.buf, .arena_off = b.off, .arena_cap = b.cap };
+    var sc: Saved = .{ .at = 3, .len = 4096, .buf = c_lease.buf, .arena_off = c_lease.off, .arena_cap = c_lease.cap };
+    pool.release(&sa);
+    pool.release(&sc);
+    pool.release(&sb);
+    try testing.expectEqual(@as(usize, 1), pool.free_len);
+    try testing.expectEqual(@as(usize, 0), pool.free_spans[0].off);
+    try testing.expectEqual(backing_mem.len, pool.free_spans[0].len);
 }
