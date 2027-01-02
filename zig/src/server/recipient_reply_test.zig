@@ -466,6 +466,23 @@ test "recipient replies: doubled tool names and inline ATEM blocks in answer mes
     try std.testing.expectEqualStrings("a.b", ns_parsed.calls.?[0].get("function").?.strField("name").?);
     const ns_mismatch = "<atem:function_calls>\n<atem:invoke name=\"x.b.a.b\">\n</atem:invoke>\n</atem:function_calls>";
     try std.testing.expect((try recipient_reply.calls(a, ns_mismatch, "x.b.a.b", ns_tools, .ended)) == null);
+    // truncated-doubled names (`x.<prefix>`, e.g. `get_weather.g` / `a.b.a`) unwrap to `x`,
+    // while unrelated suffixes, empty suffixes, or overlong suffixes stay unoffered
+    const trunc_atem = "<atem:function_calls>\n<atem:invoke name=\"get_weather.g\">\n" ++
+        "<atem:parameter name=\"city\">Cape Town</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const trunc_parsed = try tool_parse.parse(a, (try recipient_reply.calls(a, trunc_atem, "get_weather.g", tools, .ended)).?, tools, null);
+    try std.testing.expectEqualStrings("get_weather", trunc_parsed.calls.?[0].get("function").?.strField("name").?);
+    try std.testing.expectEqualStrings("{\"city\":\"Cape Town\"}", trunc_parsed.calls.?[0].get("function").?.strField("arguments").?);
+    const ns_trunc = "<atem:function_calls>\n<atem:invoke name=\"a.b.a\">\n</atem:invoke>\n</atem:function_calls>";
+    const ns_trunc_parsed = try tool_parse.parse(a, (try recipient_reply.calls(a, ns_trunc, "a.b.a", ns_tools, .ended)).?, ns_tools, null);
+    try std.testing.expectEqualStrings("a.b", ns_trunc_parsed.calls.?[0].get("function").?.strField("name").?);
+    for ([_][]const u8{ "get_weather.lookup", "get_weather.", "get_weather.get_weather_x" }) |bad_name| {
+        const bad_atem = try std.fmt.allocPrint(a, "<atem:function_calls>\n<atem:invoke name=\"{s}\">\n</atem:invoke>\n</atem:function_calls>", .{bad_name});
+        try std.testing.expect((try recipient_reply.calls(a, bad_atem, bad_name, tools, .ended)) == null);
+    }
+    const exact_tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_weather.g\",\"parameters\":{\"type\":\"object\"}}}]")).ok.array;
+    const exact_parsed = try tool_parse.parse(a, (try recipient_reply.calls(a, trunc_atem, "get_weather.g", exact_tools, .ended)).?, exact_tools, null);
+    try std.testing.expectEqualStrings("get_weather.g", exact_parsed.calls.?[0].get("function").?.strField("name").?);
     // inline ATEM inside to=user (both plain and doubled), doubled call recipient, and headerless reply
     const user_inline = " to=self<|message|>Check weather.<|eom|><|start|>assistant to=user<|message|>Checking now.\n\n" ++ doubled_atem ++ "<|eot|>";
     const call_doubled = " to=self<|message|>Check weather.<|eom|><|start|>assistant to=commentary<|message|>Checking now." ++

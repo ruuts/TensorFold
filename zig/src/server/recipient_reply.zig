@@ -100,20 +100,23 @@ fn unescape(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// The offered tool's spelling of `name`, unwrapping a doubled `x.x` name; null: not offered.
+/// The offered tool's spelling of `name`, unwrapping a doubled `x.x` or truncated-doubled `x.<prefix>` name; null: not offered.
 fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error!?[]const u8 {
     for (tools) |tool| {
         const spelled = try tool_specs.toolName(a, tool);
         if (spelled.len > 0 and std.ascii.eqlIgnoreCase(spelled, name)) return spelled;
     }
-    if (name.len < 3 or name.len % 2 == 0) return null;
-    const mid = name.len / 2;
-    if (name[mid] != '.' or !std.ascii.eqlIgnoreCase(name[0..mid], name[mid + 1 ..])) return null;
+    var best: ?[]const u8 = null;
     for (tools) |tool| {
         const spelled = try tool_specs.toolName(a, tool);
-        if (spelled.len > 0 and std.ascii.eqlIgnoreCase(spelled, name[mid + 1 ..])) return spelled;
+        if (spelled.len == 0 or name.len <= spelled.len + 1) continue;
+        if (name[spelled.len] != '.' or !std.ascii.eqlIgnoreCase(name[0..spelled.len], spelled)) continue;
+        const suffix = name[spelled.len + 1 ..];
+        if (suffix.len <= spelled.len and std.ascii.eqlIgnoreCase(spelled[0..suffix.len], suffix)) {
+            if (best == null or spelled.len > best.?.len) best = spelled;
+        }
     }
-    return null;
+    return best;
 }
 
 /// The first `<atem:function_calls>` outside Markdown code spans and fences; null: none (or only quoted).
